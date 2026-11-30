@@ -77,9 +77,15 @@ The blind protocol is the point, and it is what makes the numbers worth reading:
 ## 4. What works now
 
 - **The gate** — unit, contract, corpus-integrity and tamper-guard tests; no model required.
-  It is **not green on this commit**: measured from clean `git archive`s of `master` and of this
-  branch with the same interpreter, 40 and 30 test node ids fail respectively. So the command
-  below runs the suite; its exit status is not a statement that this repository is healthy today.
+  It is **green on this commit**: measured from a clean `git archive` with the command in
+  [Develop](#6-develop), `1393 passed`, exit `0`. `master` is still red (40 failing node ids),
+  so this is a statement about the branch, not about the repository's default branch.
+  The green is bounded and the bound is measured: ten suites that live in working trees but in no
+  revision are **not** in it, and the page does not claim them — four read source that exists only
+  uncommitted (`bench.golden_bugfix.make_model`, `ExternalScore.landed`), one fails collection
+  against this revision, three depend on host details (UTF-8 mode, interpreter path, integer
+  overflow), and one, `test_run_task_review_export`, looks like a real disagreement and is the
+  first thing I would look at next.
 - **One task end to end** — leaf flow plus evidence trail on disk (`bench/v2_leaf.py`).
 - **Any repo with a pytest suite, one command** — `bench/run_task.py` points at a local repository,
   runs the leaf flow in an isolated copy, delivers a diff and a trajectory, and grades the result
@@ -131,7 +137,7 @@ Requires Python 3.12+ and [`uv`](https://docs.astral.sh/uv/); dependencies are P
 
 ```sh
 uv sync --frozen --python 3.14        # dev deps from the committed lock; does not rewrite it
-uv run pytest -q -p no:warnings      # the gate: unit + contract, no model, ~2 min; RED today
+uv run pytest -q -p no:warnings      # the gate: unit + contract, no model; GREEN here, 1393 passed
 python3 reproduce.py                 # the numbers still recompute
 python3 docs/paper/check_citations.py
 python3 bench/checks/m1_acceptance.py   # the frozen tag and HEAD both re-derive
