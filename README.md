@@ -77,10 +77,14 @@ The blind protocol is the point, and it is what makes the numbers worth reading:
 ## 4. What works now
 
 - **The gate** — unit, contract, corpus-integrity and tamper-guard tests; no model required.
+  It is **not green on this commit**: measured from clean `git archive`s of `master` and of this
+  branch with the same interpreter, 40 and 30 test node ids fail respectively. So the command
+  below runs the suite; its exit status is not a statement that this repository is healthy today.
 - **One task end to end** — leaf flow plus evidence trail on disk (`bench/v2_leaf.py`).
-- **Any plain repo, one command** — `bench/run_task.py` points at a local repository, runs the
-  leaf flow in an isolated copy, delivers a diff and a trajectory, and grades the result with the
-  repository's own pytest suite. Scripted arms and their exit codes are under
+- **Any repo with a pytest suite, one command** — `bench/run_task.py` points at a local repository,
+  runs the leaf flow in an isolated copy, delivers a diff and a trajectory, and grades the result
+  with the repository's own pytest suite under `tests/`. Without such a suite it still finishes
+  honestly and exits `3` with no review tree. Scripted arms and their exit codes are under
   [Develop](#6-develop); the paid provider is untested.
 - **A blind sweep** — claimed vs what the external grader actually found, table and trajectories
   (`bench/v2_sweep.py`, `bench/external_score.py`).
@@ -127,7 +131,7 @@ Requires Python 3.12+ and [`uv`](https://docs.astral.sh/uv/); dependencies are P
 
 ```sh
 uv sync                              # dev deps, from uv.lock
-uv run pytest -q -p no:warnings      # the gate: unit + contract, no model, ~2 min
+uv run pytest -q -p no:warnings      # the gate: unit + contract, no model, ~2 min; RED today
 python3 reproduce.py                 # the numbers still recompute
 python3 docs/paper/check_citations.py
 python3 bench/checks/m1_acceptance.py   # the frozen tag and HEAD both re-derive
@@ -142,43 +146,58 @@ uv run python bench/v2_leaf.py --task bench/corpus/T-02-off-by-one \
 
 ### Run a task on your own repository
 
-```sh
-uv run python bench/run_task.py --repo path/to/repo \
-  --request "<one-paragraph task>" --out runs/try-1 --provider deepseek
-```
+The entry copies `--repo`, runs the leaf loop in that copy — your working tree is never written —
+applies the delivered changes to it, and runs the repository's **own** tests there. It needs a
+pytest suite under `tests/`; it does not need to be a git repository (measured without one: the run
+finishes and reports `repo-untouched git=False`). With **no** `tests/` directory it still finishes
+honestly, and exits `3`: `gate_reading=not-established`, the gate reporting
+`no-expected-tests`, and no review tree. Your own repository therefore has to bring the suite that
+is supposed to judge the work.
 
-The repository needs a pytest suite under `tests/`; it does not need to be a git repository
-(measured without one: the run finishes and reports `repo-untouched git=False`). The entry copies
-`--repo`, runs the leaf loop in that copy — your working tree is never written — applies the
-delivered changes to it, and runs the repository's **own** tests there. `--out` must be a directory
-that does not exist yet and must sit outside `--repo`; both are refusals, not warnings.
-
-**`--provider deepseek` is untested here in the only way that matters.** The provider resolves and
-imports, and with no credential at `~/.agents/auth.json` it fails cleanly: the run records
-`TransportError: DeepSeek credential unavailable` and sends no request. No arm in this checkout
-ever reached the API, so nothing on this page claims the paid path works. To reproduce anything
-here without a key, use the scripted provider:
+The block below is the one to run first. It needs no key, no network and no model: it builds a
+three-file toy repository and drives the entry with the **scripted** provider, which writes a fixed
+reply instead of asking anything. What you are then checking is the entry itself.
 
 ```sh
-cat > fake-script.json <<'EOF'
+# 1. the toy repository and the scripted reply, both under $TMPDIR, both disposable
+TOY=$(mktemp -d)
+mkdir -p "$TOY/repo/labels" "$TOY/repo/tests"
+: > "$TOY/repo/labels/__init__.py"
+printf "def label():\n    return 'draft'\n" > "$TOY/repo/labels/display.py"
+printf "from labels.display import label\n\n\ndef test_label_is_a_string():\n    assert isinstance(label(), str)\n" > "$TOY/repo/tests/test_public.py"
+cat > "$TOY/fake-script.json" <<'EOF'
 {"write_test": [{"status": "ok", "comment": "fixture", "file_path": "tests/test_self.py",
                  "content": "from labels.display import label\n\n\ndef test_ac1_preserves_the_requested_case():\n    assert label() == 'Ready'\n"},
                 {"status": "ok", "comment": "fixture", "file_path": "labels/display.py",
                  "content": "def label():\n    return 'Ready'\n"}]}
 EOF
-uv run python bench/run_task.py --repo path/to/repo \
+
+# 2. from the checkout root, once, so BOTH interpreters see the entry's dependencies
+uv sync
+uv run python bench/run_task.py --repo "$TOY/repo" \
   --request "Update labels/display.py so label() returns 'Ready' with this exact case." \
-  --out runs/try-1 --provider fake --fake-script fake-script.json
+  --out "$TOY/try-1" --provider fake --fake-script "$TOY/fake-script.json"
 ```
 
-`--out` then holds four records — `diff.patch`, `trajectory.jsonl`, `run.json`, `delivery.json` —
+That exits `0`, with `gate_reading=passed` and `criterion_reading=satisfied`. On a repository of
+your own, `--repo` and `--request` change; `fake-script.json` is a **template**, not a constant —
+the scripted reply has to name paths that exist in the tree it is writing to.
+
+`--out` must be a directory that does not exist yet and must sit outside `--repo`; both are
+refusals, not warnings. It then holds four records — `diff.patch`, `trajectory.jsonl`, `run.json`, `delivery.json` —
 beside the staged `work/` and `grade/` trees they describe. `run.json` carries the agent's own
 claim (`claimed`, `claimed_basis`), the three-word `gate_reading`, the four-word
 `criterion_reading` with its counts and whether it moved the exit code, and
 `delivered_revision.reason`. Whether your `--repo` was written is a separate key, `writeback`.
 
 Every row below was run from a clean `git archive` of this commit with the scripted provider. The
-readings are what those runs recorded, not what the source is meant to do:
+readings are what those runs recorded, not what the source is meant to do. One command re-derives
+all of it — five rows and the three guards — by building seven minimal repositories and reading
+each process's own exit status, so the table is something you can check rather than believe:
+
+```sh
+uv run python bench/exit_codes.py    # exits 0 only if every arm matches this table
+```
 
 | exit | `gate_reading` | `criterion_reading` | what it means |
 | --- | --- | --- | --- |
@@ -199,9 +218,19 @@ changed no files has a green gate, no violated criterion and still exits `0`: me
 and `stop=calls`, and exited `0` while the gate green was simply the untouched suite. Read
 `claim`, `changed` and the criterion counts, not the status alone.
 
-Neither `--provider deepseek` nor `--provider llama --server <url>` was driven in this checkout,
-so this command is **not** the V5/V6 product line in [Roadmap](#8-roadmap); it has been measured
-only where the model is scripted.
+### Not measured: the paid and server providers
+
+Neither `--provider deepseek` nor `--provider llama --server <url>` was driven in this checkout, so
+neither is the V5/V6 product line in [Roadmap](#8-roadmap); both have been measured only where the
+model is scripted. `--provider deepseek` resolves and imports, and with no credential at
+`~/.agents/auth.json` it fails cleanly — the run records `TransportError: DeepSeek credential
+unavailable` and sends no request. No arm in this checkout ever reached the API. The form, for
+completeness, not as a first run:
+
+```sh
+uv run python bench/run_task.py --repo path/to/repo \
+  --request "<one-paragraph task>" --out runs/try-2 --provider deepseek
+```
 
 **Interpreter.** Two interpreters are involved: the leaf starts the repository's own pytest as
 `python3 -m pytest` through `PATH`, and the graded gate starts it with the interpreter running
