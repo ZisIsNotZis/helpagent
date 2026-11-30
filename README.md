@@ -185,6 +185,18 @@ whose default is one of those, plain `uv sync` succeeds and the flag only costs 
 and that re-resolve silently **edits the committed lock**. `--frozen` makes the lock an input
 instead of an output. Both blocks below were run exactly as printed, with it.
 
+The claim that they need no network was tested rather than assumed. Both blocks were extracted
+mechanically from this file and re-run inside a network namespace with no route and no DNS
+(`unshare -rn`): `curl` reported `000`, `getent hosts pypi.org` no answer, and the two blocks still
+exited `0`, with the same readings as the online run — `claimed=True`, `changed=['labels/display.py']`,
+gate `passed`, criterion `satisfied`, and all seven arms of the exit-code table matching. The only
+step that needs the network is the install above.
+
+That last paragraph was measured on a Linux host that allows unprivileged user namespaces. Where
+`unshare -rn` is refused, the sentence is still what the code does — no block below reaches for the
+network — but the experiment is not yours to repeat, and a failure to reproduce it there says
+nothing about the entry.
+
 ```sh
 # 1. the toy repository and the scripted reply, both under $TMPDIR, both disposable
 TOY=$(mktemp -d)
