@@ -51,6 +51,7 @@ __all__ = [
     "shadowing_path",
     "source_only",
     "stage_blind",
+    "write_tree_file",
 ]
 
 # Same rule as harness.checks._is_test_path (parity pinned by test_staging.py):
@@ -140,6 +141,114 @@ def source_only(files: Mapping[str, str]) -> dict[str, str]:
     return {rel: text for rel, text in files.items() if not withheld_path(rel)}
 
 
+#: The encoding every tree file is written with, and therefore the only encoding any reader
+#: in this chain may assume. Named once so the read side and the write side cannot drift.
+TREE_ENCODING = "utf-8"
+
+
+class TreeDecodeError(UnicodeDecodeError):
+    """A tree file's bytes are not text this chain can carry.
+
+    Raised instead of letting a locale-dependent ``read_text`` decide two different things
+    in two different places: on this Windows host ``read_text()`` uses the host locale
+    (cp936/GBK), so a candidate file whose bytes are valid UTF-8 either raised
+    ``UnicodeDecodeError`` deep inside a reader (#1706: the whole run died with no
+    ``run.json`` at all) or was silently skipped by a ``except UnicodeDecodeError:
+    continue`` and vanished from the delivery set with no record.
+
+    This is a NAMED, catchable condition so a caller can report "this file cannot be
+    carried" instead of either crashing or dropping it silently.
+    """
+
+    def __init__(self, rel: str, raw: bytes, exc: UnicodeDecodeError) -> None:
+        super().__init__(exc.encoding, exc.object, exc.start, exc.end, exc.reason)
+        self.rel = rel
+        self.raw = raw
+
+    def __str__(self) -> str:  # pragma: no cover - message only
+        return (f"{self.rel}: {len(self.raw)} bytes are not valid {TREE_ENCODING} "
+                f"({super().__str__()})")
+
+
+def tree_read_mode() -> str:
+    """How tree files are decoded when read back (#1706).
+
+    ``drivable`` (default) decodes with :data:`TREE_ENCODING`, so the reader is the inverse
+    of :func:`write_tree_file`. ``legacy`` restores the pre-#1706 behaviour exactly: a bare
+    ``read_text()``, i.e. the HOST LOCALE (cp936 on this Windows box). The switch exists so
+    the difference this unit makes can be turned off and observed rather than asserted.
+    """
+    chosen = os.environ.get("HELPAGENT_TREE_READ", "").strip().lower()
+    if chosen == "legacy":
+        return "legacy"
+    return "drivable"
+
+
+def read_tree_file(target: Path, rel: str | None = None) -> str:
+    """Read a tree file so its text is the inverse of :func:`write_tree_file` (#1706).
+
+    See :func:`_read_tree_file_utf8` for what the default reading is, and
+    :func:`tree_read_mode` for how to get the pre-#1706 locale decoding back.
+    """
+    name = rel if rel is not None else target.name
+    if tree_read_mode() == "legacy":
+        # Pre-#1706 reading, kept reachable: locale decode, universal newlines, and the
+        # caller sees whatever the host decides (including a bare UnicodeDecodeError).
+        return target.read_text()
+    return _read_tree_file_utf8(target, name)
+
+
+def _read_tree_file_utf8(target: Path, name: str) -> str:
+    """The one writer's inverse: bytes are decoded as utf-8, lines normalised to LF.
+
+    Explicit ``utf-8`` on purpose: the default is the HOST LOCALE, which is cp936 here,
+    so the writer's encoding and the reader's decoding would disagree. Universal newlines
+    stay on (the pre-existing, documented behaviour: a CRLF file reads back as LF), which
+    is why this is not simply ``read_bytes().decode()``.
+
+    Raises :class:`TreeDecodeError` - never a bare ``UnicodeDecodeError``, and never a
+    silent skip - so a caller must say what it did with a file it cannot carry.
+    """
+    raw = target.read_bytes()
+    try:
+        text = raw.decode(TREE_ENCODING)
+    except UnicodeDecodeError as exc:
+        raise TreeDecodeError(name, raw, exc) from None
+    return text.replace("\r\n", "\n").replace("\r", "\n")
+
+
+def write_tree_file(target: Path, text: str) -> bytes:
+    """Write ``text`` so the file's BYTES are exactly ``text.encode('utf-8')``.
+
+    The ONE writer for anything that lands in a tree a model, a gate or a grader will
+    later read back. ``Path.write_text`` opens in text mode, which on Windows rewrites
+    every newline, so the file on disk is not the file that was written.
+
+    Every call site, so a fourth one is not discovered the hard way:
+
+    * :func:`stage_blind` (here) - the projection the MODEL is shown (#1209: a 60-byte
+      source projected as 65 bytes);
+    * ``bench.run_task.apply_produced`` - the DELIVERY (#1184: a 291-byte file landing as
+      304 bytes, sha 10c6b16accbb1576 instead of 8171a419e76354d8), i.e. the grader and
+      the user's repository were reading different bytes from the candidate's;
+    * ``harness/leaf.py::_write`` / ``_erase_draft`` / ``_restore_deliverable_files`` /
+      the private verification copy / the gate's ``ini`` and canary - the work tree the
+      model EDITs and the tree restored to a recorded best-evidence revision (#1329);
+    * ``harness/checks.py::check_write`` - the check pipeline's whole-file write, whose
+      landed bytes are what fixer deltas and the model's next read both measure.
+
+    The read side (``read_text``) still normalises CRLF to LF; that is a separate,
+    pre-existing property and is not changed by any of the above.
+
+    Returns the bytes actually on disk (read back), so a caller can check the write
+    instead of trusting it.
+    """
+    target.parent.mkdir(parents=True, exist_ok=True)
+    with open(target, "w", encoding="utf-8", newline="") as handle:
+        handle.write(text)
+    return target.read_bytes()
+
+
 def stage_blind(workdir: Path, files: Mapping[str, str]) -> list[str]:
     """Write the blind projection into ``workdir``; return the paths withheld.
 
@@ -148,9 +257,14 @@ def stage_blind(workdir: Path, files: Mapping[str, str]) -> list[str]:
     """
     withheld = excluded_paths(files)
     for rel, text in source_only(files).items():
-        target = workdir / rel
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text(text)
+        # Byte-exact through the shared writer: #1209 measured a 60-byte source file
+        # projected as 65 bytes (`52ab9c1246edab8f` -> `fa8d73c925ccd63f`), i.e. the model
+        # was reading a tree that does not exist on disk. #1184 fixed the same defect in
+        # the delivery path (`bench/run_task.apply_produced`), #1329 in the leaf's own
+        # work-tree writes. Line endings here are what `read_text` produced, so a CRLF
+        # source is already normalised by the snapshot step - that read-side property is
+        # unchanged and is not part of this fix.
+        write_tree_file(workdir / rel, text)
     return withheld
 
 
@@ -170,6 +284,14 @@ def _shadow_names() -> frozenset[str]:
     """
     names = set(sys.stdlib_module_names)
     names.update({"pytest", "_pytest"})
+    # Interpreter START-UP modules are import shadows too, and they are the worst kind:
+    # they run before pytest does. ``sitecustomize``/``usercustomize`` are not in
+    # ``sys.stdlib_module_names`` (they are import HOOKS, not stdlib modules), and
+    # :func:`gate_env` puts the repo root on ``PYTHONPATH`` explicitly, so a run-authored
+    # ``sitecustomize.py`` would be imported by the gate interpreter itself. Found
+    # 2026-11-21: the shadow guard missed it (staging's ``owned_paths`` blocked the write,
+    # but the gate's own pre-flight check read the tree as clean).
+    names.update({"sitecustomize", "usercustomize"})
     for entry in sys.path:
         directory = entry or os.getcwd()
         try:

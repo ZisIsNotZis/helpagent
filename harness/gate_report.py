@@ -39,7 +39,6 @@ from pathlib import Path, PurePosixPath
 
 __all__ = [
     "ANOMALIES",
-    "CANARY_PREFIX",
     "JUNIT_FAMILY_ARGS",
     "GateReport",
     "JunitCase",
@@ -49,6 +48,7 @@ __all__ = [
     "canary_token",
     "cleanup_report",
     "evaluate_gate",
+    "isolation_disclosure",
     "parse_junit",
     "private_report_path",
 ]
@@ -116,6 +116,14 @@ class GateReport:
     observed: bool
     anomaly: str = ""
     detail: str = ""
+    #: Who launched the pytest run behind this report: ``"kernel"`` (the harness ran it
+    #: itself) or ``"model"`` (it went through the allowlist/sandbox path). Recorded BESIDE
+    #: the verdict, never inside it — ``green`` keeps meaning exactly "this report is green".
+    provenance: str = ""
+    #: The filesystem boundary the command ACTUALLY ran under: ``"bwrap"`` wrapped,
+    #: ``"none"`` a bare process, ``"blocked"`` refused because no sandbox exists,
+    #: ``"denied"`` refused because the command is not allowlisted, ``""`` not recorded.
+    sandbox: str = ""
 
     @property
     def green(self) -> bool:
@@ -131,6 +139,58 @@ class GateReport:
         """
         return self.anomaly not in ("", "tests-failed")
 
+    @property
+    def isolation_verified(self) -> bool:
+        """True only when the tests behind this report ran inside a real boundary.
+
+        Deliberately NOT a synonym for green: a green gate says the tests passed, not that
+        they were confined. #873 measured that a run-authored test can open files outside
+        the work tree when the pytest run has no boundary at all.
+        """
+        return self.sandbox == "bwrap"
+
+    @property
+    def isolation_disclosure(self) -> str:
+        """The caveat a reader needs before reading this report's green as "isolated".
+
+        "" only when a boundary was actually applied.
+        """
+        return isolation_disclosure(self.provenance, self.sandbox)
+
+
+# ---------------------------------------------------------------- disclosure
+
+
+def isolation_disclosure(provenance: str, sandbox: str) -> str:
+    """ONE definition of the isolation caveat, shared by every report that prints it.
+
+    `#873` measured the gap this describes: ``bench/golden_bugfix.py:160`` and
+    ``harness/leaf.py:5483`` run the run's OWN tests with ``provenance="kernel"``, a label
+    ``harness/exec.py:168`` never wraps in the bwrap sandbox — so on a host without bwrap
+    (this one) a run-authored test opens files outside the work tree. The gate verdict is
+    left exactly as it was; this line is what stops a green from being read as "isolated".
+
+    ``sandbox`` is what RAN, not what was hoped for: ``"bwrap"`` (wrapped), ``"none"``
+    (bare process), ``"blocked"`` (refused: no sandbox exists), ``"denied"`` (refused:
+    command not allowlisted), ``""`` (not recorded).
+    """
+    if sandbox == "bwrap":
+        return ""
+    who = provenance or "unknown"
+    if sandbox == "none":
+        return (f"this verdict carries NO filesystem boundary: pytest ran as a bare "
+                f"process (provenance={who}), so a run-authored test can read files "
+                f"outside the work tree — green here means the tests passed, not that "
+                f"they were confined")
+    if sandbox == "blocked":
+        return (f"nothing ran: the {who}-provenance command was refused because no "
+                f"sandbox is available on this host")
+    if sandbox == "denied":
+        return (f"nothing ran: the {who}-provenance command was refused by the exec "
+                f"allowlist (this says nothing about whether a boundary exists)")
+    return ("isolation not recorded: this report does not say whether its pytest run had "
+            "a filesystem boundary — do not read green as isolated")
+
 
 # ------------------------------------------------------------------------- canary
 
@@ -140,9 +200,19 @@ def canary_token() -> str:
     return secrets.token_hex(16)
 
 
+def _identity_path(path: str) -> str:
+    """Normalize JUnit/pytest separators without resolving paths or changing case.
+
+    pytest xunit1 reports use backslashes on Windows. These are path separators
+    for identity, not literal POSIX filename characters. Keep parent components,
+    drive prefixes and absolute paths distinct so lookalike paths cannot match.
+    """
+    return str(PurePosixPath(path.replace("\\", "/")))
+
+
 def _canary_dir(directory: str) -> str:
     """``"."``/``""`` means the repo root; otherwise a normalized relative directory."""
-    normalized = str(PurePosixPath(directory))
+    normalized = _identity_path(directory)
     return "" if normalized in ("", ".") else normalized
 
 
@@ -217,7 +287,7 @@ def parse_junit(report_path: Path | str) -> tuple[tuple[JunitCase, ...], str]:
         name = node.get("name", "") or ""
         raw_file = node.get("file", "") or ""
         classname = node.get("classname", "") or ""
-        file = str(PurePosixPath(raw_file)) if raw_file else ""
+        file = _identity_path(raw_file) if raw_file else ""
         node_id = _selector(file, classname, name)
         if node.find("failure") is not None:
             outcome = "failed"
@@ -246,7 +316,7 @@ def evaluate_gate(
     the per-run canary can never be green.
     """
     path = Path(report_path)
-    expected = tuple(str(PurePosixPath(rel)) for rel in expected_files)
+    expected = tuple(_identity_path(rel) for rel in expected_files)
     base = {"report_path": str(path), "process_exit": process_exit, "canary": canary,
             "expected_files": expected}
 

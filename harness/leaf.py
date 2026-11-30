@@ -266,6 +266,7 @@ import json
 import keyword
 import posixpath
 import re
+import sys
 import tempfile
 import time
 from collections.abc import Awaitable, Callable, Collection, Mapping, Sequence
@@ -313,6 +314,8 @@ from harness.runner import llm_step, note
 from harness.telemetry import jsonable_envelope, record
 from harness.staging import (
     PYTEST_ISOLATION_ARGS,
+    TreeDecodeError,
+    read_tree_file,
     gate_env,
     shadowing_paths,
     PYTEST_ISOLATION_ENV,
@@ -320,6 +323,7 @@ from harness.staging import (
     is_test_path,
     owned_paths,
     shadowing_path,
+    write_tree_file,
 )
 
 __all__ = [
@@ -1123,6 +1127,7 @@ class LeafSpec:
     review_level: str = DEFAULT_REVIEW_LEVEL
     best_effort: bool = False
     best_effort_reason: str = ""
+    self_test_environment: str = ""
 
     def __post_init__(self) -> None:
         reject_node_record_fields(self)
@@ -2701,26 +2706,43 @@ def _write(workdir: Path, rel: str, content: str) -> Path:
     """
     target = workdir / rel
     try:
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text(content)
+        # #1329: byte-exact, not `write_text`. On Windows text mode rewrites every line
+        # break, so the tree the MODEL edits was not the tree on disk (a 291-byte source
+        # landed as 304 bytes, sha 10c6b16accbb1576 instead of 8171a419e76354d8).
+        write_tree_file(target, content)
     except (ValueError, OSError) as exc:
         raise WriteShapeRefused(rel, f"unwritable path ({type(exc).__name__}: {exc})") from exc
     return target
 
 
 def _read(workdir: Path, rel: str | None) -> str:
+    """A work-tree file's text, or "" when it is absent or cannot be carried (#1706).
+
+    Explicit utf-8 through :func:`read_tree_file`. A file this chain cannot decode is
+    reported as "" here rather than raising: this feeds a model-facing view and a
+    crash would end the run over the encoding of one file.
+    """
     if not rel:
         return ""
     path = workdir / rel
-    return path.read_text() if path.is_file() else ""
+    if not path.is_file():
+        return ""
+    try:
+        return read_tree_file(path, rel)
+    except (TreeDecodeError, OSError):
+        return ""
 
 
 def _repo_view(spec: LeafSpec, workdir: Path, extra: Sequence[str] = ()) -> dict[str, str]:
     view: dict[str, str] = {}
     for rel in sorted(set(spec.files) | set(extra)):
         path = workdir / rel
-        if path.is_file() and not is_test_path(rel):
-            view[rel] = path.read_text()
+        if not path.is_file() or is_test_path(rel):
+            continue
+        try:
+            view[rel] = read_tree_file(path, rel)
+        except (TreeDecodeError, OSError):
+            continue   # cannot be carried as text; the projection stays honest by omission
     return view
 
 
@@ -2735,6 +2757,27 @@ _DOTTED = re.compile(r"\b([A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)+)\b
 _CALL = re.compile(r"\b([A-Za-z_][A-Za-z0-9_]{2,})\s*\(")
 
 
+#: Suffixes that make a dotted token read as a FILENAME, not a symbol.
+_PATH_SUFFIXES = frozenset({
+    "py", "pyi", "md", "txt", "rst", "toml", "cfg", "ini", "json", "yaml", "yml",
+    "js", "ts", "html", "css", "csv", "sh", "bat", "ps1", "lock",
+})
+
+
+def _is_path_token(token: str) -> bool:
+    """True when ``token`` names a file rather than a symbol.
+
+    ``file_tokens`` alone is too greedy to filter with: its ``_FILE_TOKEN`` matches
+    ``pkg.calc.result`` whole, and that IS a symbol.  A separator or a known file
+    suffix is the reliable signal (``pkg/calc.py``, ``calc.py``).
+    """
+    canon = (token or "").replace(chr(92), "/")
+    if "/" in canon:
+        return True
+    _head, dot, tail = canon.rpartition(".")
+    return bool(dot) and tail.lower() in _PATH_SUFFIXES
+
+
 def _symbol_candidates(text: str) -> set[str]:
     """Deterministic symbol tokens named by a criterion's text."""
     out: set[str] = set()
@@ -2745,7 +2788,12 @@ def _symbol_candidates(text: str) -> set[str]:
                 out.add(token)
     out |= set(_DOTTED.findall(text or ""))
     out |= set(_CALL.findall(text or ""))
-    return {token for token in out if len(token) >= 3}
+    # A path is not a symbol.  ``_DOTTED`` matches the basename of ``pkg/calc.py``
+    # (``/`` is a word boundary, ``.`` joins the segments), and ``_word_present``
+    # would then demand the word ``py`` in the changed text.  Drop filename-shaped
+    # candidates; ``pkg.calc.result`` survives (a dot alone is not a path).
+    return {token for token in out
+            if len(token) >= 3 and not _is_path_token(token)}
 
 
 def _word_present(symbol: str, text: str) -> bool:
@@ -2768,7 +2816,8 @@ def _stripped(text: str | None) -> str:
 
 
 def _changed_files(workdir: Path,
-                   baseline: Mapping[str, str | None]) -> dict[str, tuple[str | None, str]]:
+                   baseline: Mapping[str, str | None],
+                   _undecodable: list[str] | None = None) -> dict[str, tuple[str | None, str]]:
     """The node's final diff: changed (or created) source files, original -> final.
 
     Ticket 19 round 2 (F3): two versions are the SAME file when their comment- and
@@ -2776,12 +2825,23 @@ def _changed_files(workdir: Path,
     a criterion naming the file, and to make an already-present symbol look "covered") is
     not a change.
     """
+    sink = _undecodable if _undecodable is not None else []
     changed: dict[str, tuple[str | None, str]] = {}
     for rel, original in baseline.items():
         if is_test_path(rel):
             continue
         path = workdir / rel
-        current = path.read_text() if path.is_file() else None
+        # #1706: this line USED to be `path.read_text()`, and on this Windows host that
+        # decodes with the locale (cp936), so a candidate file of valid UTF-8 raised
+        # `UnicodeDecodeError: 'gbk' codec can't decode byte 0x94` here and killed the
+        # whole run - no verdict, no run.json, nothing to read. A file that cannot be
+        # decoded is now reported as an empty diff contribution instead of an abort;
+        # `_undecodable` records it so the absence is not silent.
+        try:
+            current = read_tree_file(path, rel) if path.is_file() else None
+        except (TreeDecodeError, OSError):
+            current = None
+            sink.append(rel)
         if current is not None and _stripped(current) != _stripped(original):
             changed[rel] = (original, current)
     return changed
@@ -3096,7 +3156,9 @@ def _erase_draft(workdir: Path, baseline: Mapping[str, str | None]) -> None:
         if original is None:
             path.unlink(missing_ok=True)
         else:
-            path.write_text(original)
+            # #1329: same byte-exact rule as `_write`; a restore that re-inflates the file
+            # would leave the model's tree differing from the pre-implement tree.
+            write_tree_file(path, original)
 
 
 def _snapshot_deliverable_files(workdir: Path) -> dict[str, str]:
@@ -3113,9 +3175,13 @@ def _snapshot_deliverable_files(workdir: Path) -> dict[str, str]:
             continue
         if any(part.startswith(".") or part == "__pycache__" for part in parts):
             continue
+        rel_posix = path.relative_to(workdir).as_posix()
         try:
-            out[path.relative_to(workdir).as_posix()] = path.read_text()
-        except (UnicodeDecodeError, OSError):
+            out[rel_posix] = read_tree_file(path, rel_posix)
+        except (TreeDecodeError, OSError):
+            # #1706: an undecodable file cannot be part of a deliverable snapshot; it is
+            # skipped exactly as before, but the decoding is now the writer's encoding
+            # rather than the host locale, so this branch means "not text", not "not gbk".
             continue
     return out
 
@@ -3130,9 +3196,9 @@ def _restore_deliverable_files(workdir: Path, files: Mapping[str, str]) -> None:
     for rel in sorted(set(current) - set(files)):
         (workdir / rel).unlink(missing_ok=True)
     for rel, content in files.items():
-        target = workdir / rel
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text(content)
+        # #1329: byte-exact, or the restored revision differs from the one whose evidence
+        # was recorded (the snapshot came from a `read_text`, and `write_text` re-inflates).
+        write_tree_file(workdir / rel, content)
 
 
 #: THE single order of best-evidence STRENGTH for delivery (ticket 23 round 2),
@@ -3639,7 +3705,10 @@ ATTRIBUTION_RED_K = 1
 def _file_materially_changed(workdir: Path, baseline: Mapping[str, str | None], rel: str) -> bool:
     """True when the attempt changed ``rel`` relative to its pre-run content."""
     path = workdir / rel
-    current = path.read_text() if path.is_file() else None
+    try:
+        current = read_tree_file(path, rel) if path.is_file() else None
+    except (TreeDecodeError, OSError):
+        return True   # bytes we cannot read are not the baseline's bytes (#1706)
     if current is None:
         return False
     if rel not in baseline:
@@ -3693,6 +3762,11 @@ def _failure_frame_paths(failure_text: str) -> tuple[str, ...]:
 
 
 def _same_path(a: str, b: str) -> bool:
+    # pytest's terminal output prints Windows paths with backslashes while the
+    # report uses forward slashes; normalise so the comparison is about the path,
+    # not the separator (only local to this helper, not a global substitution).
+    a = a.replace("\\", "/")
+    b = b.replace("\\", "/")
     return a == b or a.endswith("/" + b) or b.endswith("/" + a)
 
 
@@ -4368,8 +4442,8 @@ def documented_api_problem(
         if not path.is_file():
             continue
         try:
-            source = path.read_text()
-        except (UnicodeDecodeError, OSError):
+            source = read_tree_file(path, rel)
+        except (TreeDecodeError, OSError):
             continue
         module_level |= module_level_names(source)
         methods = class_method_names(source)
@@ -5195,12 +5269,10 @@ async def _run_iv_gate(
     with tempfile.TemporaryDirectory(prefix="helpagent-iv-") as tmp:
         root = Path(tmp)
         for rel, text in tree.items():
-            target = root / rel
-            target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_text(text)
-        target = root / iv_path
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text(iv_content)
+            # #1329: the private copy must hold the candidate's exact bytes too, or the test
+            # that runs there is not reading the tree the harness described.
+            write_tree_file(root / rel, text)
+        write_tree_file(root / iv_path, iv_content)
         if node_ids is None:
             res = await _maybe_await(run_tests, root)
         else:
@@ -5409,6 +5481,9 @@ async def _default_run_tests(workdir: Path, node_ids: Sequence[str] | None = Non
     semantics (``suspected-contaminated-grade``) must not change.
     """
     workdir = Path(workdir)
+    # Windows' python3 launcher may belong to a different environment than the harness.
+    python = sys.executable if sys.platform == "win32" else "python3"
+    pytest_command = [python, "-m", "pytest", "-q"]
     shadows = shadowing_paths(workdir)
     if shadows:
         # The workdir is on PYTHONPATH so a legitimate test can import its package;
@@ -5416,7 +5491,7 @@ async def _default_run_tests(workdir: Path, node_ids: Sequence[str] | None = Non
         from harness.gate_report import GateReport
         detail = "workdir holds an import shadow: " + ", ".join(shadows)
         return ShapedResult(
-            command=["python3", "-m", "pytest", "-q"], exit=1, verdict="gate_refused",
+            command=pytest_command, exit=1, verdict="gate_refused",
             excerpts=[detail],
             gate=GateReport(report_path="", process_exit=None, canary="",
                             expected_files=(), n_tests=0, n_failed=0, n_errors=0,
@@ -5434,9 +5509,8 @@ async def _default_run_tests(workdir: Path, node_ids: Sequence[str] | None = Non
     # report's file paths (rootdir-relative) and silently breaks expected-file and
     # canary matching — a real false-negative found by a live run (T-02, 2026-09-29).
     neutral_ini = report_path.parent / "gate.ini"
-    neutral_ini.write_text("[pytest]\n")
-    canary_file.parent.mkdir(parents=True, exist_ok=True)
-    canary_file.write_text(canary_source(token))
+    write_tree_file(neutral_ini, "[pytest]\n")
+    write_tree_file(canary_file, canary_source(token))
     target_args: list[str] = []
     if node_ids is not None:
         # EXPLICIT node ids only: pytest runs exactly the criterion's tests plus the
@@ -5445,9 +5519,10 @@ async def _default_run_tests(workdir: Path, node_ids: Sequence[str] | None = Non
         target_args = [*node_ids, canary_node_id(token, canary_dir)]
     try:
         res = await k_exec(
-            ["python3", "-m", "pytest", "-q", *PYTEST_ISOLATION_ARGS,
+            [*pytest_command, *PYTEST_ISOLATION_ARGS,
              "--continue-on-collection-errors",
-             "-c", str(neutral_ini), "--rootdir=.", *target_args, *JUNIT_FAMILY_ARGS,
+             "-c", str(neutral_ini), "--rootdir=.", "--confcutdir=.",
+             *target_args, *JUNIT_FAMILY_ARGS,
              f"--junitxml={report_path}"],
             workdir, provenance="kernel", extra_env=gate_env(workdir))
     finally:
@@ -5455,6 +5530,12 @@ async def _default_run_tests(workdir: Path, node_ids: Sequence[str] | None = Non
     gate = evaluate_gate(report_path, canary=token, expected_files=expected,
                          canary_dir=canary_dir, process_exit=res.exit)
     cleanup_report(report_path)
+    # #873: this gate runs the run's OWN test files under ``provenance="kernel"``, which
+    # never enters the bwrap sandbox (harness/exec.py:177-195). The verdict is unchanged;
+    # the report now says which boundary it was earned under, so no reader can take its
+    # green as evidence of isolation. Both values come from the exec result — what RAN.
+    gate = replace(gate, provenance=getattr(res, "provenance", "") or "kernel",
+                   sandbox=getattr(res, "sandbox", ""))
     res.gate = gate
     res.exit = 0 if gate.green else _nonzero_exit(res.exit)
     return res
@@ -5470,11 +5551,22 @@ def _workdir_test_files(workdir: Path) -> tuple[str, ...]:
 
     Staging withholds every grader-owned test path, so a test file found here was
     written by the run: those are exactly the tests its own gate must have run.
+
+    A bare ``__init__.py`` under a ``tests/`` directory is only a package marker:
+    pytest's default ``python_files`` (``test_*.py`` / ``*_test.py``) never collects
+    it, so counting it as an expected test would fail an otherwise green run over a
+    file that by design has no test case. Only that exact basename is skipped; every
+    other path matching ``is_test_path`` still counts, so a genuinely missing test
+    file is still reported as expected-tests-missing.
     """
     return tuple(
-        path.relative_to(workdir).as_posix()
-        for path in sorted(workdir.rglob("*.py"))
-        if path.is_file() and is_test_path(path.relative_to(workdir).as_posix())
+        rel
+        for rel in (
+            path.relative_to(workdir).as_posix()
+            for path in sorted(workdir.rglob("*.py"))
+            if path.is_file()
+        )
+        if rel.rsplit("/", 1)[-1] != "__init__.py" and is_test_path(rel)
     )
 
 
@@ -5608,6 +5700,9 @@ def _self_test_artifacts(spec: LeafSpec) -> dict[str, str]:
         # ``_retry_self_test_artifacts`` extends this dict.
         "test_target_rule": _SELF_TEST_DESIRED_STATE_RULE,
     }
+    if spec.self_test_environment:
+        # The target rule already lives in the stable prompt. Host guidance is step-specific.
+        artifacts["self_test_environment"] = spec.self_test_environment
     if spec.planned_tests:
         # Ticket 19 D: the plan DECLARES the test cases; the self-test must expose them.
         artifacts["declared_test_cases"] = "\n".join(
@@ -5862,7 +5957,12 @@ def _normalize_test_path(rel: str, spec: LeafSpec, workdir: Path) -> tuple[str, 
     if not is_test_path(rel):
         parent = Path("tests")
     for n in range(0, 50):
-        candidate = str(parent / (f"{stem}_leaf{suffix}" if n == 0 else f"{stem}_leaf{n}{suffix}"))
+        # POSIX spelling, always: every classifier here (``is_test_path``,
+        # ``owned_paths``, ``shadowing_path``) matches forward slashes, so a candidate
+        # built with ``str(Path)`` on Windows read as "not a test path" and the
+        # parameter-layer tolerance could never relocate anything.
+        name = f"{stem}_leaf{suffix}" if n == 0 else f"{stem}_leaf{n}{suffix}"
+        candidate = posixpath.join(parent.as_posix(), name)
         if not _new_test_problem(candidate, spec, workdir):
             return candidate, f"{rel} -> {candidate} ({problem})"
     return rel, ""
@@ -5950,6 +6050,8 @@ async def run_leaf(
     run_tests: Callable[[Path], Awaitable[ShapedResult] | ShapedResult] | None = None,
     now: Callable[[], float] | None = None,
     on_event: Callable[[str, dict], None] | None = None,
+    on_candidate: Callable[[int, str, GateReport], None] | None = None,
+    on_candidate_checked: Callable[[int, GateReport], None] | None = None,
     verification_mode: str = "full",
 ) -> LeafOutcome:
     clock = now or time.monotonic
@@ -7901,8 +8003,11 @@ async def run_leaf(
                 "the delivered revision is byte-identical to the pristine source: nothing "
                 "was changed or created"
                 + (f" ({exhaustion_reason})" if exhaustion_reason else ""))
+            # No delivery and a refused restore can both be true. Keep the refusal
+            # evidence while describing the actual (unchanged) terminal tree.
             delivered = {
-                "restored": False, "restore_refused": False,
+                **(delivered if delivered.get("restore_refused") else {}),
+                "restored": False, "restore_refused": bool(delivered.get("restore_refused")),
                 "restored_over_last_written": False, "no_change_delivery": True,
                 "best_rank": (best_revision.rank if best_revision else 0),
                 "best_tier": (best_revision.tier if best_revision else ""),
@@ -8574,6 +8679,12 @@ async def run_leaf(
                 if not await settle_own_test_partition():
                     return finish()
 
+    # The optional outer retention observer may compare only with this pristine
+    # observation of the same test. This does not grant a claim or change the loop.
+    retention_baseline = ((self_test, _read(workdir, self_test), last_gate)
+                          if on_candidate is not None and verification_basis == "test"
+                          and not test_rewrites and self_test and last_gate else None)
+
     # ---- step 2: attempt loop (bounded by Budget and 3 × files, cap 9) ----
     while True:
         if budget.expired(clock()):
@@ -8720,6 +8831,13 @@ async def run_leaf(
                     emit("write_deviation_recorded", path=rel_out, reason=problem_i)
             else:
                 refused_pairs.append((rel_out, problem_i))
+        retention_attempt = (retention_baseline is not None and not deviations
+                             and shape_problem is None and not refused_pairs
+                             and len(written) > len(noop_paths)
+                             and self_test == retention_baseline[0] and not test_rewrites
+                             and _read(workdir, self_test) == retention_baseline[1])
+        if retention_attempt and on_candidate is not None:
+            on_candidate(len(attempts), retention_baseline[0], retention_baseline[2])
         attempt_deviations = [d.path for d in deviations[deviations_before:]]
         wrote = bool(written)
         source_rel = written[0] if written else (refused_pairs[0][0] if refused_pairs else "")
@@ -8773,8 +8891,13 @@ async def run_leaf(
                if wrote and verification_mode in ("full", "test") else None)
         if res is not None:
             _record_test_run("attempt", res)
-            record_gate(res)
+            gate = record_gate(res)
             last_excerpts = excerpts_of(res)
+            if (retention_attempt and on_candidate_checked is not None and gate is not None
+                    and _own_test_observation_state(res)[0] == "authenticated"
+                    and not _own_test_setup_problem(self_test, retention_baseline[1], res,
+                                                    tuple(spec.files))[0]):
+                on_candidate_checked(len(attempts), gate)
         if attempt_noop:
             # P3a/FIX 3: tell the next attempt plainly that it emitted the bytes already on
             # disk, then let the failure output it also carries say what the test expects.
@@ -9442,11 +9565,16 @@ def _write_one(
     deviation = _source_write_deviation(rel, spec, self_test)
     if rel not in baseline:
         target = workdir / rel
-        baseline[rel] = target.read_text() if target.exists() else None
+        try:
+            baseline[rel] = read_tree_file(target, rel) if target.exists() else None
+        except (TreeDecodeError, OSError):
+            # Unreadable pre-existing bytes still need a baseline entry so the write's
+            # deviation can be restored; the recorded value is "we could not read it".
+            baseline[rel] = None
     target = workdir / rel
     try:
-        on_disk: str | None = target.read_text() if target.is_file() else None
-    except (OSError, UnicodeDecodeError):
+        on_disk: str | None = read_tree_file(target, rel) if target.is_file() else None
+    except (TreeDecodeError, OSError):
         on_disk = None
     noop = on_disk is not None and on_disk == content
     try:

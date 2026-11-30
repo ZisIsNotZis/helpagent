@@ -30,7 +30,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
 
 from bench.external_score import external_score  # noqa: E402
-from harness.staging import is_test_path  # noqa: E402
+from harness.staging import TreeDecodeError, is_test_path, read_tree_file  # noqa: E402
 
 CORPUS = ROOT / "bench" / "corpus"
 ANCHOR = ROOT / "bench" / "anchor"
@@ -44,8 +44,15 @@ ANCHOR = ROOT / "bench" / "anchor"
 _TEMP_JUNK_PREFIXES = ("pytest-of-", "pytest-", ".pytest-")
 
 
-def produced_files(workdir: Path) -> dict[str, str]:
-    """Everything the run left behind, as the delivered repository."""
+def produced_files(workdir: Path, problems: list | None = None) -> dict[str, str]:
+    """Everything the run left behind, as the delivered repository.
+
+    #1706: decoded through :func:`read_tree_file` (explicit utf-8, the inverse of the one
+    writer). A file whose bytes this chain cannot carry is appended to ``problems`` and
+    skipped - the skip is what makes it visible. Before this, ``read_text()`` used the
+    host locale: a candidate file of valid UTF-8 either vanished here with no record or
+    killed the whole run inside ``harness/leaf.py`` with a bare ``UnicodeDecodeError``.
+    """
     out: dict[str, str] = {}
     for path in sorted(workdir.rglob("*")):
         rel_parts = path.relative_to(workdir).parts
@@ -55,12 +62,22 @@ def produced_files(workdir: Path) -> dict[str, str]:
             continue   # harness infrastructure (.git, .pytest_cache), not a deliverable
         if any(part.startswith(_TEMP_JUNK_PREFIXES) for part in rel_parts):
             continue   # pytest tmp_path retention, not a deliverable
+        rel_posix = path.relative_to(workdir).as_posix()
         try:
-            out[str(path.relative_to(workdir))] = path.read_text()
+            # POSIX key, always. Every consumer classifies with
+            # :mod:`harness.staging` (``is_test_path``/``owned_paths``/``shadowing_path``)
+            # and matches forward slashes, so a ``str(Path)`` key on Windows reads as an
+            # ordinary source file: a run-authored ``tests\\test_x.py`` would have been
+            # applied over the grader's own suite instead of being restored.
+            out[rel_posix] = read_tree_file(path, rel_posix)
         # A file the run itself produced may be unreadable (e.g. a chmod-000 file a
-        # test deliberately creates). Skipping it must not abort the whole
-        # measurement, and the file is not a deliverable we can score anyway.
-        except (UnicodeDecodeError, OSError):
+        # test deliberately creates, or bytes that are not utf-8 at all). Skipping it must
+        # not abort the whole measurement, but it MUST be recorded: a silently absent
+        # entry reads downstream as "the candidate never wrote that file" (#1706).
+        except (TreeDecodeError, OSError) as exc:
+            if problems is not None:
+                problems.append({"path": rel_posix,
+                                 "why": f"{type(exc).__name__}: {exc}"})
             continue
     return out
 

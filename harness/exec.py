@@ -58,6 +58,13 @@ class ShapedResult:
     # (ticket 17 F1). The process exit status is not evidence: a gate result that
     # carries a report is green only when that report is green.
     gate: GateReport | None = None
+    #: The provenance label this call was made under ("kernel" | "model" | ...).
+    provenance: str = ""
+    #: The filesystem boundary that ACTUALLY applied: "bwrap" (wrapped), "none" (a bare
+    #: process), "blocked" (refused — nothing ran). #873 measured that "kernel" never
+    #: wraps, so this field is what lets a downstream report say so instead of implying
+    #: isolation it never had.
+    sandbox: str = ""
 
     @property
     def ok(self) -> bool:
@@ -164,6 +171,11 @@ async def exec(
             verdict="policy_blocked",
             excerpts=[f"command {cmd[:1]!r} is not in the exec allowlist"],
             policy_blocked=True,
+            provenance=provenance,
+            # "denied" is NOT the same fact as "blocked": nothing ran, but because the
+            # COMMAND was not allowlisted, not because the host lacks a sandbox. A
+            # disclosure that conflated them would misattribute the refusal.
+            sandbox="denied",
         )
     if provenance == "model":
         # M4 sandbox: kernel invariant — a model-provenance command NEVER runs
@@ -175,8 +187,15 @@ async def exec(
                 command=cmd, exit=None, verdict="policy_blocked", policy_blocked=True,
                 excerpts=["model-provenance exec refused: sandbox (bwrap) unavailable — "
                           "never unsandboxed (docs/6_ARCHITECTURE.md §4.6, docs/7_INTERFACE.md §3.2)"],
+                provenance=provenance,
+                sandbox="blocked",
             )
         cmd = wrapped
+    # kernel/script provenance runs UNWRAPPED by design (exec.py:116-119: the sandbox is a
+    # model-provenance invariant). Recorded, not enforced: #873 measured that a run-authored
+    # test executed on this path opens files outside the work tree, and the gate verdict
+    # must carry that fact beside it.
+    boundary = "bwrap" if provenance == "model" else "none"
     started = asyncio.get_event_loop().time()
     try:
         proc = await asyncio.create_subprocess_exec(
@@ -198,12 +217,16 @@ async def exec(
                 excerpts=[f"timed out after {timeout_s}s"],
                 stdout_tail="", stderr_tail="",
                 duration_s=round(asyncio.get_event_loop().time() - started, 3),
+                provenance=provenance, sandbox=boundary,
             )
     except (OSError, FileNotFoundError) as exc:
         return ShapedResult(
             command=cmd, exit=None, verdict="transport_error",
             excerpts=[f"exec failed: {exc}"],
+            provenance=provenance, sandbox=boundary,
         )
     res = _shape(shaping_cmd, proc.returncode, out_b.decode(errors="replace"), err_b.decode(errors="replace"))
     res.duration_s = round(asyncio.get_event_loop().time() - started, 3)
+    res.provenance = provenance
+    res.sandbox = boundary
     return res

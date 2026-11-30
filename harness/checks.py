@@ -49,6 +49,7 @@ from harness.artifacts import filter_secrets
 from harness.exec import exec as k_exec
 from harness.repair import broken_excerpt, parse_python
 from harness.runner import note
+from harness.staging import write_tree_file
 
 __all__ = [
     "AutofixFn",
@@ -338,9 +339,10 @@ async def check_write(
     if "typecheck" in cfg.stages and target.suffix == ".py":
         pre_keys = {_finding_key(f) for f in await _collect_types(workdir)}
 
-    target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_text(content)
-    written_bytes = target.read_bytes()   # what the write itself landed — fixer deltas measure against this
+    # #1329: byte-exact (`write_tree_file`, not `write_text`) for the same reason as
+    # `harness/leaf.py::_write` -- on Windows text mode rewrites every line break, so the
+    # tree the model then edits is not the tree this pipeline wrote.
+    written_bytes = write_tree_file(target, content)   # what the write itself landed — fixer deltas measure against this
 
     findings: list[CheckFinding] = []
     fix_passes = 0
