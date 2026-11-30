@@ -157,6 +157,30 @@ def check(arm: Arm, row: dict) -> str | None:
     return None
 
 
+def preflight(entry: Path) -> str | None:
+    """Why this interpreter cannot drive the entry at all, or None when it can.
+
+    Every arm below fails identically when the entry's own imports are missing, and
+    a table of seven `exit 1 / None` rows reads as broken software rather than as
+    the reader's environment. One import check, before any arm runs, separates the
+    two - the same distinction the entry's own exit 3 makes between "the tests failed"
+    and "nothing could be read".
+    """
+    # The entry resolves its own package root from __file__, so exercise it the way it
+    # is really run. A copy outside bench/ cannot import `bench` at all, which is why
+    # mutations of the entry must stay in place rather than being moved.
+    probe = subprocess.run([sys.executable, "-B", str(entry), "--help"],
+                           cwd=str(entry.parent.parent), capture_output=True,
+                           text=True, timeout=300)
+    if probe.returncode == 0:
+        return None
+    tail = (probe.stderr or "").strip().splitlines()
+    reason = tail[-1] if tail else f"exit {probe.returncode}"
+    return (f"this interpreter cannot run the entry: {reason}\n"
+            f"  interpreter: {sys.executable}\n"
+            f"  start it through `uv run`, or use one that has the entry's dependencies")
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--keep", action="store_true",
@@ -168,6 +192,11 @@ def main(argv: list[str] | None = None) -> int:
     if not entry.is_file():
         print(f"no entry at {entry}")
         return 1
+    blocked = preflight(entry)
+    if blocked:
+        print(f"CANNOT RUN: {blocked}")
+        print("No arm was attempted, so nothing here is a statement about the exit codes.")
+        return 2
 
     work = Path(tempfile.mkdtemp(prefix="helpagent-exit-codes-"))
     rows, failures = [], []
