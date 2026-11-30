@@ -78,6 +78,10 @@ The blind protocol is the point, and it is what makes the numbers worth reading:
 
 - **The gate** — unit, contract, corpus-integrity and tamper-guard tests; no model required.
 - **One task end to end** — leaf flow plus evidence trail on disk (`bench/v2_leaf.py`).
+- **Any plain repo, one command** — `bench/run_task.py` points at a local repository, runs the
+  leaf flow in an isolated copy, delivers a diff and a trajectory, and grades the result with the
+  repository's own pytest suite. Scripted arms and their exit codes are under
+  [Develop](#6-develop); the paid provider is untested.
 - **A blind sweep** — claimed vs what the external grader actually found, table and trajectories
   (`bench/v2_sweep.py`, `bench/external_score.py`).
 - **The tree driver** — the multi-node bundle that the campaign measured and rejected
@@ -135,6 +139,76 @@ A task needs a local llama.cpp server; start it, check `/health`, then drive one
 uv run python bench/v2_leaf.py --task bench/corpus/T-02-off-by-one \
   --server http://127.0.0.1:8834 --calls 24 --deadline-hours 0.25
 ```
+
+### Run a task on your own repository
+
+```sh
+uv run python bench/run_task.py --repo path/to/repo \
+  --request "<one-paragraph task>" --out runs/try-1 --provider deepseek
+```
+
+The repository needs a pytest suite under `tests/`; it does not need to be a git repository
+(measured without one: the run finishes and reports `repo-untouched git=False`). The entry copies
+`--repo`, runs the leaf loop in that copy — your working tree is never written — applies the
+delivered changes to it, and runs the repository's **own** tests there. `--out` must be a directory
+that does not exist yet and must sit outside `--repo`; both are refusals, not warnings.
+
+**`--provider deepseek` is untested here in the only way that matters.** The provider resolves and
+imports, and with no credential at `~/.agents/auth.json` it fails cleanly: the run records
+`TransportError: DeepSeek credential unavailable` and sends no request. No arm in this checkout
+ever reached the API, so nothing on this page claims the paid path works. To reproduce anything
+here without a key, use the scripted provider:
+
+```sh
+cat > fake-script.json <<'EOF'
+{"write_test": [{"status": "ok", "comment": "fixture", "file_path": "tests/test_self.py",
+                 "content": "from labels.display import label\n\n\ndef test_ac1_preserves_the_requested_case():\n    assert label() == 'Ready'\n"},
+                {"status": "ok", "comment": "fixture", "file_path": "labels/display.py",
+                 "content": "def label():\n    return 'Ready'\n"}]}
+EOF
+uv run python bench/run_task.py --repo path/to/repo \
+  --request "Update labels/display.py so label() returns 'Ready' with this exact case." \
+  --out runs/try-1 --provider fake --fake-script fake-script.json
+```
+
+`--out` then holds four records — `diff.patch`, `trajectory.jsonl`, `run.json`, `delivery.json` —
+beside the staged `work/` and `grade/` trees they describe. `run.json` carries the agent's own
+claim (`claimed`, `claimed_basis`), the three-word `gate_reading`, the four-word
+`criterion_reading` with its counts and whether it moved the exit code, and
+`delivered_revision.reason`. Whether your `--repo` was written is a separate key, `writeback`.
+
+Every row below was run from a clean `git archive` of this commit with the scripted provider. The
+readings are what those runs recorded, not what the source is meant to do:
+
+| exit | `gate_reading` | `criterion_reading` | what it means |
+| --- | --- | --- | --- |
+| `0` | `passed` | `satisfied` or `not-established` | the repository's tests pass and no observed check contradicts the request |
+| `4` | `passed` | `violated` | the tests pass but an observed check contradicted the request. The fifth value, returned only where `0` was |
+| `3` | `not-established` | any | the gate took **no reading**: no expected test, no report, a collection error. Nothing here says the tests pass or fail |
+| `2` | `passed` | any | `ACCEPTANCE INVALID`: a reading was attempted and could not be taken, so the run does not establish that the behaviour was measured |
+| `1` | `failed` or `passed` | any | a reading disagreed — the repository's tests fail, or a caller the run held to (such as `--external-check`) rejected the delivery |
+
+Three guards keep those numbers from lying, each measured: a red gate with a violated row still
+exits `1`, so `4` cannot hide `1`; `4` is never returned for a `not-established` reading or an
+empty ledger, so "could not tell" never becomes "contradicted"; and `3` is not `2`, because `2`
+already means "the gate was green and a later reader could not run".
+
+**`0` is not "the request was met".** It means nothing observed contradicted it. A run that
+changed no files has a green gate, no violated criterion and still exits `0`: measured with
+`--provider deepseek` and no key at all, where the run changed 0 files, recorded `claimed=false`
+and `stop=calls`, and exited `0` while the gate green was simply the untouched suite. Read
+`claim`, `changed` and the criterion counts, not the status alone.
+
+Neither `--provider deepseek` nor `--provider llama --server <url>` was driven in this checkout,
+so this command is **not** the V5/V6 product line in [Roadmap](#8-roadmap); it has been measured
+only where the model is scripted.
+
+**Interpreter.** Two interpreters are involved: the leaf starts the repository's own pytest as
+`python3 -m pytest` through `PATH`, and the graded gate starts it with the interpreter running
+`run_task.py`. Start the command through `uv run` so the `PATH` one has pytest. Under a bare system
+`PATH` the run still exits honestly (`stop=self-test-unverified`, nothing applied), but the leaf's
+own test cannot run and no review tree is produced. One interpreter having pytest does not mean the
+other does.
 
 Server flags, the sweep driver, the corpus contract and how to add a task are in
 [`docs/9_IMPLEMENTATION.md`](docs/9_IMPLEMENTATION.md).
