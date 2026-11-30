@@ -238,6 +238,28 @@ claim (`claimed`, `claimed_basis`), the three-word `gate_reading`, the four-word
 `criterion_reading` with its counts and whether it moved the exit code, and
 `delivered_revision.reason`. Whether your `--repo` was written is a separate key, `writeback`.
 
+**Audit that record afterwards.** `bench/delivery_check.py` re-derives `delivery.json`'s claims
+from the bytes on disk instead of believing the record. It takes the file the run just wrote:
+
+```sh
+uv run --frozen python bench/delivery_check.py --record "$TOY/try-1/delivery.json"
+```
+
+It exits `0` verified, `1` contradicted, `2` could-not-run, `3` not-applicable, and its three
+questions are answered separately: `[bytes]` re-hashes the delivered tree against the record's
+manifest, `[judge]` replays the recorded pass through a judge **you** supply and pin
+(`--trusted-judge`, `--trusted-judge-sha256`) instead of taking the judge from the record, and
+`[retention]` checks whether an earlier candidate was actually kept. Measured here on the run block
+above: `COULD-NOT-RUN`, exit `2`, with `[bytes] verified`, `[judge] could-not-run: replay requires an
+independently approved local judge path and SHA-256`, `[retention] not-applicable`. That `2` is the
+honest answer — no judge was approved, so nothing here says the delivered behaviour was measured.
+
+Two things it does not do, both measured. It is not foolproof in the direction you would most want:
+changing one byte of the judged tree flipped it to `CONTRADICTED` and exit `1` (`1 differing, 0
+missing, 0 extra`), but the tests that ship with it in `tests/unit/` do **not** guard the exit-code
+map — setting `NOT_APPLICABLE` from `3` to `0` left all 30 of them green. And it needs the same
+install as everything else: a bare `python3` fails at the `pydantic` import before it reads a record.
+
 Every row below was run from a clean `git archive` of this commit with the scripted provider. The
 readings are what those runs recorded, not what the source is meant to do. One command re-derives
 all of it — five rows and the three guards — by building seven minimal repositories and reading
