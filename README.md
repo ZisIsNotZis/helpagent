@@ -130,7 +130,7 @@ that makes the two arms comparable is stated in
 Requires Python 3.12+ and [`uv`](https://docs.astral.sh/uv/); dependencies are PyPI-visible only.
 
 ```sh
-uv sync                              # dev deps, from uv.lock
+uv sync --frozen --python 3.14        # dev deps from the committed lock; does not rewrite it
 uv run pytest -q -p no:warnings      # the gate: unit + contract, no model, ~2 min; RED today
 python3 reproduce.py                 # the numbers still recompute
 python3 docs/paper/check_citations.py
@@ -154,9 +154,36 @@ honestly, and exits `3`: `gate_reading=not-established`, the gate reporting
 `no-expected-tests`, and no review tree. Your own repository therefore has to bring the suite that
 is supposed to judge the work.
 
-The block below is the one to run first. It needs no key, no network and no model: it builds a
-three-file toy repository and drives the entry with the **scripted** provider, which writes a fixed
-reply instead of asking anything. What you are then checking is the entry itself.
+The block below is the one to run first, and it has exactly one prerequisite: the install under
+this sentence. Beyond that install it needs no key, no network and no model — it builds a three-file
+toy repository and drives the entry with the **scripted** provider, which writes a fixed reply
+instead of asking anything. What you are then checking is the entry itself.
+
+Precondition, once, and the only step here that uses the network. The entry imports `pydantic`
+and `tree-sitter`; an interpreter without them stops at the import, before the entry decides
+anything.
+
+```sh
+uv sync --frozen --python 3.14    # PyPI, once; the lockfile is read, never rewritten
+```
+
+Measured, with a working network (`https://pypi.org/simple/` answered `200`):
+
+| command | exit | what it did |
+| --- | --- | --- |
+| `uv sync` | `1` | uv picked CPython `3.15.2`; that interpreter has no `pydantic-core` wheel, so uv tried to build it from source and failed with `rustup could not choose a version of cargo to run` |
+| `uv sync --python /usr/bin/python3.14` | `0` | `Installed 18 packages`, but it **rewrote `uv.lock`** — `revision = 3` became `5` and `prerelease-mode = "allow"` disappeared |
+| `uv sync --frozen --python /usr/bin/python3.14` | `0` | `Installed 18 packages`; `uv.lock` byte-identical (`sha256 d117bcc4…`) |
+
+The first row is a property of the interpreter, not of the repository: `requires-python` is
+`>=3.12`, but `3.15` has no `pydantic-core` wheel yet, so uv falls back to a source build and needs
+Rust. Naming a version that does have wheels — `3.12` through `3.14` today — is enough; on a host
+whose default is one of those, plain `uv sync` succeeds and the flag only costs typing.
+
+`--frozen` is the part that is not optional here. uv 0.13.9 re-resolves despite a fresh lockfile
+(`Resolving despite existing lockfile due to change in pre-release mode: allow vs. if-necessary`),
+and that re-resolve silently **edits the committed lock**. `--frozen` makes the lock an input
+instead of an output. Both blocks below were run exactly as printed, with it.
 
 ```sh
 # 1. the toy repository and the scripted reply, both under $TMPDIR, both disposable
@@ -172,16 +199,25 @@ cat > "$TOY/fake-script.json" <<'EOF'
                  "content": "def label():\n    return 'Ready'\n"}]}
 EOF
 
-# 2. from the checkout root, once, so BOTH interpreters see the entry's dependencies
-uv sync
-uv run python bench/run_task.py --repo "$TOY/repo" \
+# 2. from the checkout root, in the environment the precondition just built
+uv run --frozen python bench/run_task.py --repo "$TOY/repo" \
   --request "Update labels/display.py so label() returns 'Ready' with this exact case." \
   --out "$TOY/try-1" --provider fake --fake-script "$TOY/fake-script.json"
 ```
 
-That exits `0`, with `gate_reading=passed` and `criterion_reading=satisfied`. On a repository of
+That exits `0`, with `gate_reading=passed` and `criterion_reading=satisfied`. Those readings
+come from `run.json`, not from the summary line: measured from a clean export of this commit, the
+`uv run` form above recorded `claimed=True basis=own-test`, `changed=['labels/display.py']`, gate
+`passed`, criterion `satisfied` (1 satisfied / 0 violated / 0 unverifiable). On a repository of
 your own, `--repo` and `--request` change; `fake-script.json` is a **template**, not a constant —
 the scripted reply has to name paths that exist in the tree it is writing to.
+
+**Run it the way it is written.** Starting the same command as `.venv/bin/python bench/run_task.py`
+(with `.venv/bin` *not* on `PATH`) still exits `0` and looks successful, but records something else
+entirely: `claimed=False basis=own-test` and `stop=self-test-unverified`, `changed=[]`, and a
+`criterion_reading` of `not-established` — the leaf's own test could not run, because it looks for
+`python3` on `PATH`. Same tree, same provider, different reading; that is the difference the entry
+labels `missed-success`. `uv run` is what puts the right interpreter first; it is not decoration.
 
 `--out` must be a directory that does not exist yet and must sit outside `--repo`; both are
 refusals, not warnings. It then holds four records — `diff.patch`, `trajectory.jsonl`, `run.json`, `delivery.json` —
@@ -196,8 +232,15 @@ all of it — five rows and the three guards — by building seven minimal repos
 each process's own exit status, so the table is something you can check rather than believe:
 
 ```sh
-uv run python bench/exit_codes.py    # exits 0 only if every arm matches this table
+uv run --frozen python bench/exit_codes.py    # exits 0 only if every arm matches this table
 ```
+
+That command checks the interpreter before it runs any arm. Given one that cannot import the
+entry's dependencies, it prints `CANNOT RUN`, names the exception and the fix, and exits `2` with
+the sentence "no arm was attempted, so nothing here is a statement about the exit codes" — rather
+than a table of identical failures that would read as broken software. Measured on a bare system
+`python3`: `CANNOT RUN … No module named 'pydantic'`, exit `2`. That `2` is the checker's own
+verdict about your environment; it is not the entry's exit `2` from the table below.
 
 | exit | `gate_reading` | `criterion_reading` | what it means |
 | --- | --- | --- | --- |
