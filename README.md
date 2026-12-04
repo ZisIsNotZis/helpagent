@@ -20,6 +20,9 @@ from this repository in one command.**
 > extended from this checkout: it ran a local 4B model on a GPU, and the machine holding it now has
 > none ([`docs/3_REQUIREMENT.md#no-gpu-and-none-expected-on-this-machine`](docs/3_REQUIREMENT.md#no-gpu-and-none-expected-on-this-machine)).
 
+**Here to run a task?** Start with [Run a task on your own repository](#run-a-task-on-your-own-repository).
+The default branch, `master`, is for reproducing the paper and does not contain `bench/run_task.py`.
+
 ## 1. Read the result
 
 | what | where |
@@ -39,13 +42,17 @@ the baseline's token count; the tree-of-children bundle is **NEGATIVE** (`14/70`
 
 ## 2. Quick start
 
+**Reproduce the paper:** the commands below clone the default branch (`master`).
+**Run a task:** skip this clone and follow [Run a task on your own repository](#run-a-task-on-your-own-repository),
+which starts with its own clone of `site/entry-docs`. The task runner is not on `master`.
+
 ```sh
 git clone https://github.com/ZisIsNotZis/helpagent && cd helpagent
 python3 reproduce.py                 # every decisive number, from committed rows only
 python3 docs/paper/check_citations.py   # the paper still quotes those numbers: 0 unresolved
 ```
 
-No install, no model, no network, no 2 GB campaign archive — the entry point reads
+After cloning, no install, model, network, or 2 GB campaign archive is needed: reproduction reads
 `bench/projection/` (half a megabyte, tracked) and fails loudly on a starved or zero-row input.
 Reading the paper needs nothing at all: [`docs/paper/preprint.md`](docs/paper/preprint.md).
 
@@ -77,11 +84,11 @@ The blind protocol is the point, and it is what makes the numbers worth reading:
 ## 4. What works now
 
 - **The gate** — unit, contract, corpus-integrity and tamper-guard tests; no model required.
-  It is **green on this commit**: measured from a clean `git archive` with the command in
-  [Develop](#6-develop), `1393 passed`, exit `0`. `master` is still red (40 failing node ids),
-  so this is a statement about the branch, not about the repository's default branch.
-  The green is bounded and the bound is measured: ten suites that live in working trees but in no
-  revision are **not** in it, and the page does not claim them — four read source that exists only
+  The last recorded Linux/Python 3.14 unit and contract run on `site/entry-docs` was
+  `1393 passed`, exit `0`, on `0859922677270193e795682e9fa3941dda8382bb`. It was not rerun
+  for this documentation change. That result does not cover `master`, whose last reported
+  gate was red (40 failing node IDs). Ten suites that lived only in working trees at the time
+  were **not** in that run — four read source that exists only
   uncommitted (`bench.golden_bugfix.make_model`, `ExternalScore.landed`), one fails collection
   against this revision, three depend on host details (UTF-8 mode, interpreter path, integer
   overflow), and one, `test_run_task_review_export`, looks like a real disagreement and is the
@@ -137,7 +144,7 @@ Requires Python 3.12+ and [`uv`](https://docs.astral.sh/uv/); dependencies are P
 
 ```sh
 uv sync --frozen --python 3.14        # dev deps from the committed lock; does not rewrite it
-uv run pytest -q -p no:warnings      # the gate: unit + contract, no model; GREEN here, 1393 passed
+uv run pytest -q -p no:warnings      # unit + contract; see the measured scope in §4
 python3 reproduce.py                 # the numbers still recompute
 python3 docs/paper/check_citations.py
 python3 bench/checks/m1_acceptance.py   # the frozen tag and HEAD both re-derive
@@ -152,59 +159,28 @@ uv run python bench/v2_leaf.py --task bench/corpus/T-02-off-by-one \
 
 ### Run a task on your own repository
 
-The entry copies `--repo`, runs the leaf loop in that copy — your working tree is never written —
-applies the delivered changes to it, and runs the repository's **own** tests there. It needs a
-pytest suite under `tests/`; it does not need to be a git repository (measured without one: the run
-finishes and reports `repo-untouched git=False`). With **no** `tests/` directory it still finishes
-honestly, and exits `3`: `gate_reading=not-established`, the gate reporting
-`no-expected-tests`, and no review tree. Your own repository therefore has to bring the suite that
-is supposed to judge the work.
+Start here from a directory that does not yet contain `helpagent-entry`. You need Linux, Git,
+[`uv`](https://docs.astral.sh/uv/) and Python 3.14. **Clone `site/entry-docs`, not the default
+`master`: `master` does not have this runner.**
 
-The block below is the one to run first, and it has exactly one prerequisite: the install under
-this sentence. Beyond that install it needs no key, no network and no model — it builds a three-file
-toy repository and drives the entry with the **scripted** provider, which writes a fixed reply
-instead of asking anything. What you are then checking is the entry itself.
-
-Precondition, once, and the only step here that uses the network. The entry imports `pydantic`
-and `tree-sitter`; an interpreter without them stops at the import, before the entry decides
-anything.
+**1. Get the code and install the locked dependencies.** The clone needs network access; the
+install may also need it on a cold cache. `--frozen` uses the committed lockfile without rewriting it.
 
 ```sh
-uv sync --frozen --python 3.14    # PyPI, once; the lockfile is read, never rewritten
+git clone --branch site/entry-docs --single-branch https://github.com/ZisIsNotZis/helpagent helpagent-entry &&
+cd helpagent-entry &&
+uv sync --frozen --python 3.14
 ```
 
-Measured, with a working network (`https://pypi.org/simple/` answered `200`):
-
-| command | exit | what it did |
-| --- | --- | --- |
-| `uv sync` | `1` | uv picked CPython `3.15.2`; that interpreter has no `pydantic-core` wheel, so uv tried to build it from source and failed with `rustup could not choose a version of cargo to run` |
-| `uv sync --python /usr/bin/python3.14` | `0` | `Installed 18 packages`, but it **rewrote `uv.lock`** — `revision = 3` became `5` and `prerelease-mode = "allow"` disappeared |
-| `uv sync --frozen --python /usr/bin/python3.14` | `0` | `Installed 18 packages`; `uv.lock` byte-identical (`sha256 d117bcc4…`) |
-
-The first row is a property of the interpreter, not of the repository: `requires-python` is
-`>=3.12`, but `3.15` has no `pydantic-core` wheel yet, so uv falls back to a source build and needs
-Rust. Naming a version that does have wheels — `3.12` through `3.14` today — is enough; on a host
-whose default is one of those, plain `uv sync` succeeds and the flag only costs typing.
-
-`--frozen` is the part that is not optional here. uv 0.13.9 re-resolves despite a fresh lockfile
-(`Resolving despite existing lockfile due to change in pre-release mode: allow vs. if-necessary`),
-and that re-resolve silently **edits the committed lock**. `--frozen` makes the lock an input
-instead of an output. Both blocks below were run exactly as printed, with it.
-
-The claim that they need no network was tested rather than assumed. Both blocks were extracted
-mechanically from this file and re-run inside a network namespace with no route and no DNS
-(`unshare -rn`): `curl` reported `000`, `getent hosts pypi.org` no answer, and the two blocks still
-exited `0`, with the same readings as the online run — `claimed=True`, `changed=['labels/display.py']`,
-gate `passed`, criterion `satisfied`, and all seven arms of the exit-code table matching. The only
-step that needs the network is the install above.
-
-That last paragraph was measured on a Linux host that allows unprivileged user namespaces. Where
-`unshare -rn` is refused, the sentence is still what the code does — no block below reaches for the
-network — but the experiment is not yours to repeat, and a failure to reproduce it there says
-nothing about the entry.
+**2. Run the scripted example offline.** Once step 1 succeeds, stay in the same shell and
+directory. No network, API key, or model is needed. The example creates a disposable repository
+and uses a fixed reply. It passes only if the runner exits `0` **and** `run.json` confirms the
+expected file changed, the repository tests passed, and the request criterion was satisfied.
+Look for `Scripted example passed` at the end; exit `0` from the runner alone is not enough.
+On WSL, leave `TMPDIR` unset or point it to Linux storage, not a Windows-mounted directory.
 
 ```sh
-# 1. the toy repository and the scripted reply, both under $TMPDIR, both disposable
+# Create a disposable repository and a fixed reply.
 TOY=$(mktemp -d)
 mkdir -p "$TOY/repo/labels" "$TOY/repo/tests"
 : > "$TOY/repo/labels/__init__.py"
@@ -217,18 +193,31 @@ cat > "$TOY/fake-script.json" <<'EOF'
                  "content": "def label():\n    return 'Ready'\n"}]}
 EOF
 
-# 2. from the checkout root, in the environment the precondition just built
-uv run --frozen python bench/run_task.py --repo "$TOY/repo" \
+# Run in the installed environment without syncing or reaching package indexes.
+uv run --offline --no-sync python bench/run_task.py --repo "$TOY/repo" \
   --request "Update labels/display.py so label() returns 'Ready' with this exact case." \
-  --out "$TOY/try-1" --provider fake --fake-script "$TOY/fake-script.json"
+  --out "$TOY/try-1" --provider fake --fake-script "$TOY/fake-script.json" &&
+uv run --offline --no-sync python - "$TOY/try-1/run.json" <<'PY'
+import json
+from pathlib import Path
+import sys
+
+path = Path(sys.argv[1])
+run = json.loads(path.read_text(encoding="utf-8"))
+observed = (run["changed"], run["gate_reading"], run["criterion_reading"]["reading"])
+if observed != (["labels/display.py"], "passed", "satisfied"):
+    raise SystemExit(f"Scripted example did not pass: {observed!r} ({path})")
+print(f"Scripted example passed: gate=passed, criterion=satisfied ({path})")
+PY
 ```
 
-That exits `0`, with `gate_reading=passed` and `criterion_reading=satisfied`. Those readings
-come from `run.json`, not from the summary line: measured from a clean export of this commit, the
-`uv run` form above recorded `claimed=True basis=own-test`, `changed=['labels/display.py']`, gate
-`passed`, criterion `satisfied` (1 satisfied / 0 violated / 0 unverifiable). On a repository of
-your own, `--repo` and `--request` change; `fake-script.json` is a **template**, not a constant —
-the scripted reply has to name paths that exist in the tree it is writing to.
+The final line names the receipt. This is acceptance of the toy run, not a result for the
+HelpAgent engineering gate or a real model. The runner copies `--repo` and applies changes and
+runs tests in the copy, not in your working tree. On a repository of your own, supply `--repo`
+and `--request`; a scripted reply is a template and must name the paths for that repository.
+Bring a pytest suite under `tests/`; without it the runner exits `3`, records
+`gate_reading=not-established` (`no-expected-tests`), and produces no review tree. The input need
+not be a Git repository.
 
 **Run it the way it is written.** Starting the same command as `.venv/bin/python bench/run_task.py`
 (with `.venv/bin` *not* on `PATH`) still exits `0` and looks successful, but records something else

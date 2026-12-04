@@ -12,6 +12,9 @@
 > 它本来要指向的产品并不存在。它真正的产出是一套测量协议、三个结论，以及一批被撤回的说法 ——
 > 如今写成了一篇论文，一个人不跑模型也能读懂、能核对。
 
+**想运行自己的仓库任务？** 从[任务入口](README.md#run-a-task-on-your-own-repository)开始。默认分支
+`master` 用来复算论文，不包含 `bench/run_task.py`；任务入口会带你单独克隆 `site/entry-docs`。
+
 ## 1. 结果在这里
 
 | 内容 | 位置 |
@@ -30,13 +33,16 @@
 
 ## 2. 快速开始
 
+**复算论文**才用下面的命令，它会克隆默认分支 `master`。**运行任务**请跳过这个克隆，改走
+[任务入口](README.md#run-a-task-on-your-own-repository)：克隆和首次安装可能需要网络；装好后，脚本化示例不需要联网、密钥或模型。
+
 ```sh
 git clone https://github.com/ZisIsNotZis/helpagent && cd helpagent
 python3 reproduce.py                    # 每个决定性数字，只读已提交的数据行
 python3 docs/paper/check_citations.py   # 论文引用的还是这些数字：0 处未解析
 ```
 
-不用安装、不用模型、不联网、也不需要那 2 GB 的 campaign 归档 —— 入口读取的是
+克隆之后，复算不用安装、不用模型、不联网，也不需要那 2 GB 的 campaign 归档。它读取的是
 `bench/projection/`（约半兆，已入库），输入缺失或一行数据都没有时会直接报错停下。
 只想读论文的话什么依赖都不用：[`docs/paper/preprint.md`](docs/paper/preprint.md)。
 
