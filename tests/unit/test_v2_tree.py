@@ -1345,15 +1345,26 @@ def test_audit_records_a_metadata_only_change_and_does_not_repair_it(tmp_path):
     """A chmod/ownership-only change is invisible to content comparison, so it is
     recorded as a metadata violation and deliberately left unrepaired."""
     stage(tmp_path)
+    target = tmp_path / "pkg/b.py"
+    # Do not let the caller's umask choose the starting mode for this test.
+    target.chmod(0o644)
+    original_mode = stat.S_IMODE(target.stat().st_mode)
+    original_bytes = target.read_bytes()
     before = tree_run.snapshot_workdir(tmp_path)
-    (tmp_path / "pkg/b.py").chmod(0o600)
 
-    audit = tree_run.audit_leaf_boundary(tmp_path, before, ("pkg/a.py",))
+    target.chmod(0o444)
+    try:
+        changed_mode = stat.S_IMODE(target.stat().st_mode)
+        assert changed_mode != original_mode, "fixture did not change observable permissions"
+        audit = tree_run.audit_leaf_boundary(tmp_path, before, ("pkg/a.py",))
 
-    assert audit.violations == ["pkg/b.py"]
-    assert audit.metadata == ["pkg/b.py"]
-    assert audit.restored == []
-    assert stat.S_IMODE((tmp_path / "pkg/b.py").stat().st_mode) == 0o600  # left as found
+        assert audit.violations == ["pkg/b.py"]
+        assert audit.metadata == ["pkg/b.py"]
+        assert audit.restored == []
+        assert stat.S_IMODE(target.stat().st_mode) == changed_mode  # left as found
+        assert target.read_bytes() == original_bytes
+    finally:
+        target.chmod(original_mode)
 
 
 def test_restore_is_refused_when_a_parent_component_is_gone(tmp_path):
